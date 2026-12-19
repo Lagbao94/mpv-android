@@ -1,0 +1,236 @@
+diff --git a/app/src/main/java/is/xyz/mpv/DialogueEnhance.kt b/app/src/main/java/is/xyz/mpv/DialogueEnhance.kt
+new file mode 100644
+index 0000000..e728ca9
+--- /dev/null
++++ b/app/src/main/java/is/xyz/mpv/DialogueEnhance.kt
+@@ -0,0 +1,140 @@
++package `is`.xyz.mpv
++
++import androidx.appcompat.app.AlertDialog
++import android.content.Context
++import android.preference.PreferenceManager
++import android.view.ViewGroup
++import android.widget.LinearLayout
++import android.widget.SeekBar
++import android.widget.Switch
++import android.widget.TextView
++
++/**
++ * Dialogue Enhance for mpv-android, built only from FFmpeg filters.
++ *
++ *  - Separation ("Tach loi"):
++ *      5.1/7.1 -> boosts the real centre channel (FC) while folding down to stereo.
++ *      Stereo  -> FFmpeg `dialoguenhance` extracts the centred voice, then folds back.
++ *  - Dynamic ("Dieu chinh dong"): `dynaudnorm` acts as a volume leveler,
++ *      lifting quiet speech and holding back loud scenes.
++ *  - `alimiter` at the end keeps the result from clipping.
++ *
++ * The filter is labelled @dialog so it can be replaced live without touching
++ * any af= the user set in mpv.conf.
++ */
++object DialogueEnhance {
++    private const val LABEL = "@dialog"
++    private const val KEY_ON = "dialog_enhance_on"
++    private const val KEY_SEP = "dialog_enhance_sep"
++    private const val KEY_DYN = "dialog_enhance_dyn"
++
++    var enabled = false
++    var separation = 5   // 0..10
++    var dynamic = 5      // 0..10
++    private var channels = 0   // 0 = not known yet, so the first report always applies
++
++    fun load(context: Context) {
++        val p = PreferenceManager.getDefaultSharedPreferences(context)
++        enabled = p.getBoolean(KEY_ON, false)
++        separation = p.getInt(KEY_SEP, 5)
++        dynamic = p.getInt(KEY_DYN, 5)
++    }
++
++    private fun save(context: Context) {
++        PreferenceManager.getDefaultSharedPreferences(context).edit()
++            .putBoolean(KEY_ON, enabled)
++            .putInt(KEY_SEP, separation)
++            .putInt(KEY_DYN, dynamic)
++            .apply()
++    }
++
++    /** Called when the decoded audio's channel count becomes known or changes. */
++    fun onChannelCount(count: Long) {
++        if (count <= 0 || count.toInt() == channels) return
++        channels = count.toInt()
++        apply()
++    }
++
++    internal fun buildFilter(ch: Int, sep: Int, dyn: Int): String? {
++        val parts = mutableListOf<String>()
++
++        if (sep > 0) {
++            if (ch >= 6) {
++                // Normalise 5.1(side)/7.1 to plain 5.1 so the channel names below exist.
++                val c = "%.2f".format(java.util.Locale.US, 0.7 + 0.08 * sep)   // 0.78..1.50
++                parts += "aformat=channel_layouts=5.1"
++                parts += "pan=stereo|FL=0.5*FL+$c*FC+0.35*BL+0.2*LFE|FR=0.5*FR+$c*FC+0.35*BR+0.2*LFE"
++            } else if (ch == 2) {
++                val e = "%.1f".format(java.util.Locale.US, 0.3 * sep)          // 0.3..3.0
++                parts += "dialoguenhance=enhance=$e:voice=4"
++                parts += "pan=stereo|FL=FL+FC|FR=FR+FC"
++            }
++            // mono: nothing to separate
++        }
++
++        if (dyn > 0) {
++            val g = 31 - 2 * dyn                       // odd, 29..11: smaller reacts faster
++            val m = "%.1f".format(java.util.Locale.US, 3.0 + 1.5 * dyn)  // max gain 4.5..18x
++            parts += "dynaudnorm=f=250:g=$g:p=0.9:m=$m"
++        }
++
++        if (parts.isEmpty()) return null
++        parts += "alimiter=limit=0.9"
++        return "$LABEL:lavfi=[${parts.joinToString(",")}]"
++    }
++
++    fun apply() {
++        // Removing a label that is not in the chain is harmless.
++        MPVLib.command(arrayOf("af", "remove", LABEL))
++        if (!enabled) return
++        val f = buildFilter(channels, separation, dynamic) ?: return
++        MPVLib.command(arrayOf("af", "add", f))
++    }
++
++    fun showDialog(context: Context, onDismiss: () -> Unit) {
++        val pad = (16 * context.resources.displayMetrics.density).toInt()
++        val root = LinearLayout(context).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(pad, pad, pad, 0)
++        }
++
++        val sw = Switch(context).apply {
++            text = context.getString(R.string.dialog_enhance_on)
++            isChecked = enabled
++        }
++        root.addView(sw)
++
++        fun slider(titleRes: Int, initial: Int, onChange: (Int) -> Unit) {
++            val label = TextView(context)
++            fun setLabel(v: Int) { label.text = context.getString(titleRes, v) }
++            setLabel(initial)
++            val bar = SeekBar(context).apply {
++                max = 10
++                progress = initial
++                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
++                    override fun onProgressChanged(s: SeekBar?, v: Int, fromUser: Boolean) {
++                        setLabel(v); onChange(v)
++                    }
++                    override fun onStartTrackingTouch(s: SeekBar?) {}
++                    // Rebuild the filter only when the finger lifts, not on every tick.
++                    override fun onStopTrackingTouch(s: SeekBar?) { if (enabled) apply() }
++                })
++            }
++            root.addView(label, LinearLayout.LayoutParams(
++                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = pad })
++            root.addView(bar)
++        }
++        slider(R.string.dialog_enhance_sep, separation) { separation = it }
++        slider(R.string.dialog_enhance_dyn, dynamic) { dynamic = it }
++
++        sw.setOnCheckedChangeListener { _, on -> enabled = on; apply() }
++
++        AlertDialog.Builder(context)
++            .setTitle(R.string.dialog_enhance)
++            .setView(root)
++            .setPositiveButton(R.string.dialog_ok, null)
++            .setOnDismissListener { save(context); onDismiss() }
++            .create()
++            .show()
++    }
++}
+diff --git a/app/src/main/java/is/xyz/mpv/MPVActivity.kt b/app/src/main/java/is/xyz/mpv/MPVActivity.kt
+index 3698227..5f42124 100644
+--- a/app/src/main/java/is/xyz/mpv/MPVActivity.kt
++++ b/app/src/main/java/is/xyz/mpv/MPVActivity.kt
+@@ -493,6 +493,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+         }
+ 
+         gestures.syncSettings(prefs, resources)
++        DialogueEnhance.load(applicationContext)
+ 
+         val statsMode = prefs.getString("stats_mode", "") ?: ""
+         this.statsFPS = statsMode == "native_fps"
+@@ -1543,6 +1544,11 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+             })
+         }
+ 
++        buttons.add(MenuItem(R.id.dialogEnhanceBtn) {
++            DialogueEnhance.showDialog(this) { restoreState() }
++            false
++        })
++
+         // audio / sub delay get a decimal picker
+         buttons.add(MenuItem(R.id.audioDelayBtn) {
+             val picker = DecimalPickerDialog(-600.0, 600.0)
+@@ -1574,6 +1580,8 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+             hiddenButtons.addAll(arrayOf(R.id.rowVideo1, R.id.rowVideo2, R.id.aspectBtn))
+         if (player.aid == -1 || player.vid == -1)
+             hiddenButtons.add(R.id.audioDelayBtn)
++        if (player.aid == -1)
++            hiddenButtons.add(R.id.dialogEnhanceBtn)
+         if (player.sid == -1 && player.secondarySid == -1)
+             hiddenButtons.addAll(arrayOf(R.id.subDelayBtn, R.id.rowSubSeek))
+         /******/
+@@ -1979,6 +1987,8 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+     }
+ 
+     override fun eventProperty(property: String, value: Long) {
++        if (property == "audio-params/channel-count")
++            DialogueEnhance.onChannelCount(value)
+         if (psc.update(property, value))
+             updateMediaSession()
+ 
+diff --git a/app/src/main/java/is/xyz/mpv/MPVView.kt b/app/src/main/java/is/xyz/mpv/MPVView.kt
+index ecb9415..b7e1b62 100644
+--- a/app/src/main/java/is/xyz/mpv/MPVView.kt
++++ b/app/src/main/java/is/xyz/mpv/MPVView.kt
+@@ -191,7 +191,8 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
+             Property("shuffle", MPV_FORMAT_FLAG),
+             Property("hwdec-current"),
+             Property("mute", MPV_FORMAT_FLAG),
+-            Property("current-tracks/audio/selected")
++            Property("current-tracks/audio/selected"),
++            Property("audio-params/channel-count", MPV_FORMAT_INT64)
+         )
+ 
+         for ((name, format) in p)
+diff --git a/app/src/main/res/layout/dialog_advanced_menu.xml b/app/src/main/res/layout/dialog_advanced_menu.xml
+index 3f9200c..fa3c9ea 100644
+--- a/app/src/main/res/layout/dialog_advanced_menu.xml
++++ b/app/src/main/res/layout/dialog_advanced_menu.xml
+@@ -161,6 +161,14 @@
+ 
+         </TableRow>
+ 
++        <Button
++            android:id="@+id/dialogEnhanceBtn"
++            style="@style/Widget.AppCompat.Button.Borderless"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:text="@string/dialog_enhance"
++            android:textAllCaps="false" />
++
+         <Button
+             android:id="@+id/aspectBtn"
+             style="@style/Widget.AppCompat.Button.Borderless"
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index fe28a9f..60bd99a 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -49,6 +49,10 @@
+     <string name="saturation">Saturation</string>
+     <string name="aspect_ratio">Aspect ratio</string>
+     <string name="audio_delay">Audio delay</string>
++    <string name="dialog_enhance">Dialogue Enhance</string>
++    <string name="dialog_enhance_on">Bật Dialogue Enhance</string>
++    <string name="dialog_enhance_sep">Tách lời: %1$d</string>
++    <string name="dialog_enhance_dyn">Điều chỉnh động (leveler): %1$d</string>
+     <string name="sub_delay">Subtitle delay</string>
+     <string name="notice_show_all_files">Showing all files</string>
+     <string name="notice_show_media_files">Showing media files only</string>
