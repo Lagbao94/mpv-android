@@ -9,6 +9,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - name: Apply patches
+        run: |
+          for p in *.patch; do
+            [ -e "$p" ] || continue
+            echo "Applying $p"
+            git apply --whitespace=nowarn "$p"
+          done
       - uses: actions/setup-java@v6
         with:
           java-version: '17'
